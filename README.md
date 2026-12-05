@@ -1,4 +1,4 @@
-![OpenCode Chat Manager](assets/banner.png)
+![OpenCode Chat Manager](assets/opencode-chat-manager-banner.png)
 
 [English](#english) · [Русский](#русский)
 
