@@ -47,3 +47,9 @@ cargo test --locked
 ```
 
 Готовый файл находится по пути `target\release\OpenCodeChatManager.exe`. Параметр `--demo` открывает интерфейс с вымышленными сессиями.
+
+## License / Лицензия
+
+MIT. See [LICENSE](LICENSE) / MIT. См. [LICENSE](LICENSE).
+
+Third-party notices: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
