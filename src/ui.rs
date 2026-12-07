@@ -2,7 +2,10 @@ use crate::catalog::CatalogRow;
 use crate::drawing::{self, Align, Canvas, Glyph, Rect, FG, MUTED, SECTION, SUBTITLE, TINY};
 use crate::language::{delete_word, demo_title, tr, trf, Language};
 use crate::processes::OpenCodeRunning;
-use crate::service::{make_plan, Chat, DeletePlan, DeleteResult, Service};
+use crate::service::{
+    make_plan, make_project_plan, Chat, DeletePlan, DeleteResult, Project, ProjectDeleteResult,
+    ProjectPlan, Service,
+};
 use crate::time::{from_unix_local, now_local};
 use crate::{err, wide, Result};
 use chrono::{Datelike, Duration as Days};
@@ -66,8 +69,11 @@ const WM_NCUAHDRAWFRAME: u32 = 0x00af;
 
 enum Work {
     Load(Option<Option<PathBuf>>),
+    LoadProjects,
     Prepare(HashSet<String>, bool),
+    PrepareProjects(HashSet<String>),
     Delete(DeletePlan),
+    DeleteProjects(ProjectPlan),
     Scan,
     Clean(HashSet<String>),
     CloseProcesses { force: bool },
@@ -75,8 +81,11 @@ enum Work {
 
 enum Outcome {
     Loaded(Vec<Chat>),
+    ProjectsLoaded(Vec<Project>),
     Prepared(DeletePlan, bool),
+    ProjectsPrepared(ProjectPlan),
     Deleted(DeleteResult),
+    ProjectsDeleted(ProjectDeleteResult),
     Scanned(Result<Vec<CatalogRow>>),
     Cleaned(usize),
     ProcessesClosed { all: bool, force: bool },
@@ -133,12 +142,21 @@ impl Worker {
                             }
                             Outcome::Loaded(service.list_all()?)
                         }
+                        Work::LoadProjects => Outcome::ProjectsLoaded(service.list_projects()?),
                         Work::Prepare(ids, all) => {
                             Outcome::Prepared(make_plan(&service.list_all()?, &ids)?, all)
+                        }
+                        Work::PrepareProjects(ids) => {
+                            Outcome::ProjectsPrepared(service.prepare_project_delete(&ids)?)
                         }
                         Work::Delete(plan) => Outcome::Deleted(service.delete(plan, |i, n| {
                             let _ = events.send(Event::Progress(i, n));
                         })?),
+                        Work::DeleteProjects(plan) => {
+                            Outcome::ProjectsDeleted(service.delete_projects(plan, |i, n| {
+                                let _ = events.send(Event::Progress(i, n));
+                            })?)
+                        }
                         Work::Scan => Outcome::Scanned(service.stale_links()),
                         Work::Clean(ids) => Outcome::Cleaned(service.clean_links(ids)?),
                         Work::CloseProcesses { force } => Outcome::ProcessesClosed {
@@ -170,6 +188,12 @@ impl Drop for Worker {
             let _ = thread.join();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum View {
+    Chats,
+    Projects,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,11 +231,13 @@ impl Scope {
 enum ListItem {
     Group(&'static str),
     Chat(usize),
+    Project(usize),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     Scope(Scope),
+    View(View),
     Repair,
     Settings,
     Language(Language),
@@ -223,10 +249,13 @@ enum Action {
     ClearSearch,
     Auxiliary,
     Row(usize),
+    ProjectRow(usize),
     Select,
     Clear,
     Delete,
     DeleteAll,
+    DeleteProjects,
+    DeleteProjectsAll,
     CancelDialog,
     Confirm,
     Find,
@@ -280,6 +309,7 @@ struct Dialog {
 
 enum Prompt {
     Delete(DeletePlan),
+    DeleteProjects(ProjectPlan),
     Clean(HashSet<String>),
     Settings,
     CloseProcesses { force: bool },
@@ -342,6 +372,64 @@ fn deletion_details(rows: &[Chat], grouped: bool) -> String {
         .join("\n\n")
 }
 
+fn list_date(seconds: Option<i64>, today: chrono::NaiveDate) -> String {
+    from_unix_local(seconds.unwrap_or(0))
+        .map(|timestamp| {
+            if timestamp.date() == today {
+                timestamp.format("%H:%M").to_string()
+            } else if Language::current() == Language::Russian {
+                let months = [
+                    "янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя",
+                    "дек",
+                ];
+                format!(
+                    "{:02} {}",
+                    timestamp.day(),
+                    months[timestamp.month0() as usize]
+                )
+            } else {
+                timestamp.format("%d %b").to_string()
+            }
+        })
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+fn chat_count(n: usize) -> String {
+    match Language::current() {
+        Language::English if n == 1 => "1 chat".to_owned(),
+        Language::English => format!("{n} chats"),
+        Language::Russian => {
+            let noun = match (n % 10, n % 100) {
+                (1, n) if n != 11 => "чат",
+                (2..=4, n) if !(12..=14).contains(&n) => "чата",
+                _ => "чатов",
+            };
+            format!("{n} {noun}")
+        }
+    }
+}
+
+fn project_details(projects: &[Project]) -> String {
+    projects
+        .iter()
+        .map(|project| {
+            let archived = if project.archived {
+                format!(" · {}", tr("архив", "archived"))
+            } else {
+                String::new()
+            };
+            format!(
+                "• {}\n  {}  ·  {}{}",
+                project.title(),
+                project.worktree,
+                chat_count(project.sessions),
+                archived
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 impl Dialog {
     fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
         Self {
@@ -360,12 +448,15 @@ impl Dialog {
         self
     }
     fn phrase(&self) -> bool {
-        matches!(self.prompt, Some(Prompt::Delete(_)))
+        matches!(
+            self.prompt,
+            Some(Prompt::Delete(_) | Prompt::DeleteProjects(_))
+        )
     }
 
     fn can_confirm(&self, phrase: &str) -> bool {
         match &self.prompt {
-            Some(Prompt::Delete(_)) => phrase.trim() == delete_word(),
+            Some(Prompt::Delete(_) | Prompt::DeleteProjects(_)) => phrase.trim() == delete_word(),
             Some(Prompt::Clean(ids)) => !ids.is_empty(),
             _ => true,
         }
@@ -498,6 +589,10 @@ struct App {
     loaded: bool,
     rows: Vec<Chat>,
     checked: HashSet<String>,
+    projects: Vec<Project>,
+    project_checked: HashSet<String>,
+    projects_loaded: bool,
+    view: View,
     scope: Scope,
     executable: Option<PathBuf>,
     query: String,
@@ -542,6 +637,10 @@ impl App {
             loaded: false,
             rows: Vec::new(),
             checked: HashSet::new(),
+            projects: Vec::new(),
+            project_checked: HashSet::new(),
+            projects_loaded: false,
+            view: View::Chats,
             scope: Scope::All,
             executable: None,
             query: String::new(),
@@ -635,13 +734,100 @@ impl App {
         self.redraw();
     }
 
+    fn rebuild_projects(&mut self) {
+        let query: String = self.query.trim().case_fold().collect();
+        let mut active = Vec::new();
+        let mut archived = Vec::new();
+        for (index, project) in self.projects.iter().enumerate() {
+            if !query.is_empty() {
+                let text: String =
+                    format!("{} {} {}", project.title(), project.id, project.worktree)
+                        .as_str()
+                        .case_fold()
+                        .collect();
+                if !text.contains(&query) {
+                    continue;
+                }
+            }
+            if project.archived {
+                archived.push(index);
+            } else {
+                active.push(index);
+            }
+        }
+        self.list.clear();
+        self.visible.clear();
+        for (name, rows) in [
+            (tr("Рабочие папки", "Workspaces"), active),
+            (tr("Архив", "Archive"), archived),
+        ] {
+            if rows.is_empty() {
+                continue;
+            }
+            self.list.push(ListItem::Group(name));
+            self.visible.extend(&rows);
+            self.list.extend(rows.into_iter().map(ListItem::Project));
+        }
+        self.scroll = self.scroll.min(self.max_scroll());
+        if let Some(Action::ProjectRow(index)) = self.focus {
+            if !self.visible.contains(&index) {
+                self.focus = None;
+            }
+        }
+        self.redraw();
+    }
+
+    fn rebuild_current(&mut self) {
+        match self.view {
+            View::Chats => self.rebuild(),
+            View::Projects => self.rebuild_projects(),
+        }
+    }
+
     fn accept_rows(&mut self, rows: Vec<Chat>) {
         let ids: HashSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
         self.checked.retain(|id| ids.contains(id.as_str()));
         self.rows = rows;
         self.loaded = true;
         self.status = Status::Updated(now_local().time());
-        self.rebuild();
+        if self.view == View::Chats {
+            self.rebuild();
+        } else {
+            self.rebuild_projects();
+            self.ensure_projects();
+        }
+    }
+
+    fn accept_projects(&mut self, projects: Vec<Project>) {
+        let ids: HashSet<_> = projects.iter().map(|project| project.id.as_str()).collect();
+        self.project_checked.retain(|id| ids.contains(id.as_str()));
+        self.projects = projects;
+        self.projects_loaded = true;
+        self.status = Status::Updated(now_local().time());
+        if self.view == View::Projects {
+            self.rebuild_projects();
+        }
+    }
+
+    fn ensure_projects(&mut self) {
+        if self.view == View::Projects && !self.projects_loaded && !self.busy {
+            self.status = Status::Loading;
+            self.start(Work::LoadProjects);
+        }
+    }
+
+    fn ensure_chats(&mut self) {
+        if self.view == View::Chats && !self.loaded && !self.busy {
+            self.status = Status::Loading;
+            self.start(Work::Load(None));
+        }
+    }
+
+    fn ensure_current(&mut self) {
+        match self.view {
+            View::Chats => self.ensure_chats(),
+            View::Projects => self.ensure_projects(),
+        }
     }
 
     fn start(&mut self, work: Work) {
@@ -658,7 +844,13 @@ impl App {
 
     fn refresh(&mut self) {
         self.status = Status::Loading;
-        self.start(Work::Load(None));
+        match self.view {
+            View::Chats => self.start(Work::Load(None)),
+            View::Projects => {
+                self.projects_loaded = false;
+                self.start(Work::LoadProjects);
+            }
+        }
     }
 
     fn prepare(&mut self, all: bool) {
@@ -669,6 +861,20 @@ impl App {
         };
         if !ids.is_empty() {
             self.start(Work::Prepare(ids, all));
+        }
+    }
+
+    fn prepare_projects(&mut self, all: bool) {
+        let ids = if all {
+            self.projects
+                .iter()
+                .map(|project| project.id.clone())
+                .collect()
+        } else {
+            self.project_checked.clone()
+        };
+        if !ids.is_empty() {
+            self.start(Work::PrepareProjects(ids));
         }
     }
 
@@ -698,6 +904,7 @@ impl App {
                 self.open_dialog(dialog);
             }
             Ok(Outcome::Loaded(rows)) => self.accept_rows(rows),
+            Ok(Outcome::ProjectsLoaded(projects)) => self.accept_projects(projects),
             Ok(Outcome::Prepared(plan, all)) => {
                 let details = deletion_details(&plan.affected, all);
                 let n = plan.affected.len();
@@ -739,6 +946,7 @@ impl App {
                 );
             }
             Ok(Outcome::Deleted(result)) => {
+                self.projects_loaded = false;
                 if let Some(rows) = result.rows {
                     self.accept_rows(rows);
                 } else {
@@ -765,6 +973,91 @@ impl App {
                     .join("\n");
                 let title = if details.is_empty() {
                     tr("Удаление завершено", "Deletion complete")
+                } else {
+                    tr("Проверьте результат", "Review the result")
+                };
+                let mut dialog = Dialog::new(title, text).with_details(details);
+                if result.open_code_running {
+                    dialog = dialog.with_prompt(Prompt::CloseProcesses { force: false });
+                }
+                self.open_dialog(dialog);
+            }
+            Ok(Outcome::ProjectsPrepared(plan)) => {
+                let n = plan.projects.len();
+                let chats: usize = plan.projects.iter().map(|project| project.sessions).sum();
+                let title = match Language::current() {
+                    Language::English if n == 1 => "Delete 1 project from OpenCode?".to_owned(),
+                    Language::English => format!("Delete {n} projects from OpenCode?"),
+                    Language::Russian => {
+                        let noun = match (n % 10, n % 100) {
+                            (1, n) if n != 11 => "проект",
+                            (2..=4, n) if !(12..=14).contains(&n) => "проекта",
+                            _ => "проектов",
+                        };
+                        format!("Удалить {n} {noun} из OpenCode?")
+                    }
+                };
+                let body = if self.demo {
+                    tr(
+                        "Это демо. Будут убраны только вымышленные проекты. Папки на диске не изменяются.",
+                        "This is a demo. Only sample projects will be removed. Folders on disk are not changed.",
+                    )
+                    .to_owned()
+                } else {
+                    let mut body = tr(
+                        "Информация о проектах будет удалена из OpenCode, папки на диске останутся.",
+                        "Project metadata will be removed from OpenCode; folders on disk will stay.",
+                    )
+                    .to_owned();
+                    if chats > 0 {
+                        body.push(' ');
+                        body.push_str(&match Language::current() {
+                            Language::Russian => format!(
+                                "Вместе с проектами будут удалены их чаты: {}.",
+                                chat_count(chats)
+                            ),
+                            Language::English => format!(
+                                "Chats in these projects will also be deleted: {}.",
+                                chat_count(chats)
+                            ),
+                        });
+                    }
+                    body
+                };
+                self.open_dialog(
+                    Dialog::new(title, body)
+                        .with_details(project_details(&plan.projects))
+                        .with_prompt(Prompt::DeleteProjects(plan)),
+                );
+            }
+            Ok(Outcome::ProjectsDeleted(result)) => {
+                self.loaded = false;
+                if let Some(rows) = result.rows {
+                    self.accept_projects(rows);
+                } else {
+                    self.status = Status::RefreshNeeded;
+                }
+                let mut text = trf!(
+                    "Проекты удалены из OpenCode: {}.",
+                    "Projects removed from OpenCode: {}.",
+                    result.deleted.len()
+                );
+                if !self.demo && !result.open_code_running {
+                    text.push_str(tr(
+                        " Папки на диске не изменены. Теперь можно открыть OpenCode.",
+                        " Folders on disk were not changed. You can reopen OpenCode now.",
+                    ));
+                }
+                let details = result
+                    .failed
+                    .into_iter()
+                    .map(|(id, error)| format!("{id}: {error}"))
+                    .chain(result.refresh_error)
+                    .chain(result.sidebar_error)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let title = if details.is_empty() {
+                    tr("Проекты удалены", "Projects removed")
                 } else {
                     tr("Проверьте результат", "Review the result")
                 };
@@ -885,9 +1178,18 @@ impl App {
             );
             button.icon = Some(icon);
             button.style = Style::Nav;
-            button.selected = scope == self.scope;
+            button.selected = self.view == View::Chats && scope == self.scope;
             result.push(button);
         }
+        let mut projects = Button::new(
+            Action::View(View::Projects),
+            Rect(15, 338, 192, 42),
+            tr("Проекты", "Projects"),
+        );
+        projects.icon = Some(Glyph::Folder);
+        projects.style = Style::Nav;
+        projects.selected = self.view == View::Projects;
+        result.push(projects);
         for (i, (action, label, icon)) in [
             (
                 Action::Repair,
@@ -939,22 +1241,36 @@ impl App {
         refresh.icon = Some(Glyph::Refresh);
         refresh.enabled = !self.busy;
         result.push(refresh);
-        let mut delete_all = Button::new(
-            Action::DeleteAll,
-            Rect(w - 171, 70, 135, 36),
-            tr("Полная очистка", "Delete all chats"),
-        );
-        delete_all.style = Style::Danger;
-        delete_all.enabled = !self.busy && !self.rows.is_empty();
-        result.push(delete_all);
-        let mut auxiliary = Button::new(
-            Action::Auxiliary,
-            Rect(w - 141, 228, 105, 39),
-            tr("Служебные", "Auxiliary"),
-        );
-        auxiliary.selected = self.auxiliary;
-        result.push(auxiliary);
-        let selection = !self.checked.is_empty();
+        if self.view == View::Chats {
+            let mut delete_all = Button::new(
+                Action::DeleteAll,
+                Rect(w - 171, 70, 135, 36),
+                tr("Полная очистка", "Delete all chats"),
+            );
+            delete_all.style = Style::Danger;
+            delete_all.enabled = !self.busy && !self.rows.is_empty();
+            result.push(delete_all);
+            let mut auxiliary = Button::new(
+                Action::Auxiliary,
+                Rect(w - 141, 228, 105, 39),
+                tr("Служебные", "Auxiliary"),
+            );
+            auxiliary.selected = self.auxiliary;
+            result.push(auxiliary);
+        } else {
+            let mut delete_all = Button::new(
+                Action::DeleteProjectsAll,
+                Rect(w - 171, 70, 135, 36),
+                tr("Полная очистка", "Delete all"),
+            );
+            delete_all.style = Style::Danger;
+            delete_all.enabled = !self.busy && self.projects_loaded && !self.projects.is_empty();
+            result.push(delete_all);
+        }
+        let selection = match self.view {
+            View::Chats => !self.checked.is_empty(),
+            View::Projects => !self.project_checked.is_empty(),
+        };
         let mut select = Button::new(
             Action::Select,
             Rect(w - if selection { 422 } else { 315 }, y, 109, 39),
@@ -971,12 +1287,19 @@ impl App {
             clear.enabled = !self.busy;
             result.push(clear);
         }
-        let mut delete = Button::new(
-            Action::Delete,
-            Rect(w - 198, y, 162, 39),
-            tr("Удалить выбранные", "Delete selected"),
-        );
-        delete.style = Style::Primary;
+        let (delete_action, delete_label) = match self.view {
+            View::Chats => (Action::Delete, tr("Удалить выбранные", "Delete selected")),
+            View::Projects => (
+                Action::DeleteProjects,
+                tr("Удалить проекты", "Delete projects"),
+            ),
+        };
+        let mut delete = Button::new(delete_action, Rect(w - 198, y, 162, 39), delete_label);
+        delete.style = if self.view == View::Projects {
+            Style::Danger
+        } else {
+            Style::Primary
+        };
         delete.enabled = selection && !self.busy;
         result.push(delete);
         result
@@ -1025,6 +1348,7 @@ impl App {
             Some(Prompt::Delete(_)) => {
                 (tr("Удалить навсегда", "Delete permanently"), Style::Danger)
             }
+            Some(Prompt::DeleteProjects(_)) => (tr("Удалить", "Delete"), Style::Danger),
             Some(Prompt::Clean(_)) => (tr("Очистить", "Remove"), Style::Primary),
             _ => (tr("Понятно", "OK"), Style::Primary),
         };
@@ -1044,7 +1368,7 @@ impl App {
             .iter()
             .map(|item| match item {
                 ListItem::Group(_) => 39,
-                ListItem::Chat(_) => 72,
+                ListItem::Chat(_) | ListItem::Project(_) => 72,
             })
             .sum::<i32>()
             + 12
@@ -1072,7 +1396,7 @@ impl App {
         self.list.iter().copied().map(move |item| {
             let (height, space) = match item {
                 ListItem::Group(_) => (39, 0),
-                ListItem::Chat(_) => (69, 3),
+                ListItem::Chat(_) | ListItem::Project(_) => (69, 3),
             };
             let rect = Rect(x, top, w - 13, height);
             top += height + space;
@@ -1116,11 +1440,17 @@ impl App {
             return Some(Action::ScrollBar);
         }
         if !self.busy && layout.list.contains(x, y) {
-            if let Some(index) = self.list_geometry().find_map(|(item, rect)| match item {
-                ListItem::Chat(index) if rect.contains(x, y) => Some(index),
-                _ => None,
+            if let Some(action) = self.list_geometry().find_map(|(item, rect)| {
+                if !rect.contains(x, y) {
+                    return None;
+                }
+                match item {
+                    ListItem::Chat(index) => Some(Action::Row(index)),
+                    ListItem::Project(index) => Some(Action::ProjectRow(index)),
+                    ListItem::Group(_) => None,
+                }
             }) {
-                return Some(Action::Row(index));
+                return Some(action);
             }
         }
         find(self.buttons(layout))
@@ -1293,26 +1623,37 @@ impl App {
             Left,
         );
         canvas.text(
-            tr("История  /  Чаты", "History  /  Chats"),
-            Rect(240, 13, 300, 26),
+            tr("Проекты", "Projects"),
+            Rect(27, 305, 170, 23),
             12,
             400,
-            MUTED,
+            SECTION,
             Left,
         );
-        canvas.text(
-            tr("История чатов", "Chat history"),
-            Rect(254, 68, w - 479, 42),
-            29,
-            600,
-            FG,
-            Left,
-        );
-        canvas.text(
-            tr(
-                "Всё, над чем вы работали. Оставьте только нужное.",
-                "Browse and manage your local OpenCode chats.",
+        let (crumb, heading, subtitle, search_hint) = match self.view {
+            View::Chats => (
+                tr("История  /  Чаты", "History  /  Chats"),
+                tr("История чатов", "Chat history"),
+                tr(
+                    "Всё, над чем вы работали. Оставьте только нужное.",
+                    "Browse and manage your local OpenCode chats.",
+                ),
+                tr("Поиск по чатам", "Search chats"),
             ),
+            View::Projects => (
+                tr("Проекты  /  Рабочие папки", "Projects  /  Workspaces"),
+                tr("Проекты", "Projects"),
+                tr(
+                    "Папки, которые знает OpenCode. Историю можно очистить, файлы останутся.",
+                    "Folders known to OpenCode. Clear their history without touching the files.",
+                ),
+                tr("Поиск по проектам", "Search projects"),
+            ),
+        };
+        canvas.text(crumb, Rect(240, 13, 300, 26), 12, 400, MUTED, Left);
+        canvas.text(heading, Rect(254, 68, w - 479, 42), 29, 600, FG, Left);
+        canvas.text(
+            subtitle,
             Rect(254, 113, w - 290, 28),
             14,
             400,
@@ -1323,7 +1664,7 @@ impl App {
         canvas.icon(Glyph::Search, Rect(270, 176, 19, 19), MUTED);
         if snapshot || !self.search_edit_visible() || self.query.is_empty() {
             let text = if self.query.is_empty() {
-                tr("Поиск по чатам", "Search chats")
+                search_hint
             } else {
                 &self.query
             };
@@ -1347,10 +1688,14 @@ impl App {
                 },
             );
         }
-        let count = if self.loaded {
-            format!("{}  ·  {}", self.scope.count_label(), self.visible.len())
-        } else {
-            tr("Загрузка…", "Loading…").to_owned()
+        let count = match self.view {
+            View::Chats if self.loaded => {
+                format!("{}  ·  {}", self.scope.count_label(), self.visible.len())
+            }
+            View::Projects if self.projects_loaded => {
+                format!("{}  ·  {}", tr("Проекты", "Projects"), self.visible.len())
+            }
+            _ => tr("Загрузка…", "Loading…").to_owned(),
         };
         canvas.text(&count, Rect(254, 233, 330, 28), 12, 400, MUTED, Left);
         let clip = canvas.physical(list);
@@ -1358,13 +1703,21 @@ impl App {
             SaveDC(canvas.dc);
             IntersectClipRect(canvas.dc, clip.left, clip.top, clip.right, clip.bottom);
         }
-        if self.loaded && self.visible.is_empty() {
+        let loaded = match self.view {
+            View::Chats => self.loaded,
+            View::Projects => self.projects_loaded,
+        };
+        if loaded && self.visible.is_empty() {
+            let empty = if self.query.trim().is_empty() {
+                match self.view {
+                    View::Chats => tr("Здесь пока нет чатов", "No chats yet"),
+                    View::Projects => tr("Здесь пока нет проектов", "No projects yet"),
+                }
+            } else {
+                tr("Ничего не найдено", "No matches found")
+            };
             canvas.text(
-                if self.query.trim().is_empty() {
-                    tr("Здесь пока нет чатов", "No chats yet")
-                } else {
-                    tr("Ничего не найдено", "No matching chats")
-                },
+                empty,
                 Rect(list.0, list.1 + list.3 / 2 - 10, list.2, 20),
                 14,
                 400,
@@ -1442,25 +1795,69 @@ impl App {
                         MUTED,
                         Left,
                     );
-                    let date = from_unix_local(row.updated_at.unwrap_or(0))
-                        .map(|timestamp| {
-                            if timestamp.date() == today {
-                                timestamp.format("%H:%M").to_string()
-                            } else if Language::current() == Language::Russian {
-                                let months = [
-                                    "янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен",
-                                    "окт", "ноя", "дек",
-                                ];
-                                format!(
-                                    "{:02} {}",
-                                    timestamp.day(),
-                                    months[timestamp.month0() as usize]
-                                )
-                            } else {
-                                timestamp.format("%d %b").to_string()
-                            }
-                        })
-                        .unwrap_or_else(|| "—".to_owned());
+                    let date = list_date(row.updated_at, today);
+                    canvas.text(
+                        &date,
+                        Rect(r.0 + r.2 - 91, r.1, 75, r.3),
+                        12,
+                        400,
+                        MUTED,
+                        Right,
+                    );
+                }
+                ListItem::Project(index) => {
+                    let project = &self.projects[index];
+                    let selected = self.project_checked.contains(&project.id);
+                    if selected || self.hover == Some(Action::ProjectRow(index)) {
+                        canvas.rounded(
+                            r,
+                            12,
+                            Some(if selected { 0x242424 } else { 0x202020 }),
+                            None,
+                        );
+                    }
+                    let check = Rect(r.0 + 16, r.1 + 25, 18, 18);
+                    canvas.rounded(
+                        check,
+                        5,
+                        selected.then_some(0xe7e7e7),
+                        Some(if selected { 0xd9d9d9 } else { 0x535353 }),
+                    );
+                    if selected {
+                        canvas.check_mark(check.0, check.1);
+                    }
+                    if self.focus == Some(Action::ProjectRow(index)) && self.keyboard {
+                        canvas.rounded(
+                            Rect(check.0 - 2, check.1 - 2, 22, 22),
+                            7,
+                            None,
+                            Some(0xa0a0a0),
+                        );
+                    }
+                    canvas.text(
+                        &project.title(),
+                        Rect(r.0 + 51, r.1 + 8, r.2 - 149, 26),
+                        15,
+                        400,
+                        FG,
+                        Left,
+                    );
+                    let mut caption = if project.archived {
+                        format!("{} · ", tr("Архив", "Archived"))
+                    } else {
+                        String::new()
+                    };
+                    caption.push_str(&trf!("Чатов: {}", "Chats: {}", project.sessions));
+                    caption.push_str(&format!("  ·  {}", project.worktree));
+                    canvas.text(
+                        &caption,
+                        Rect(r.0 + 51, r.1 + 37, r.2 - 149, 22),
+                        12,
+                        400,
+                        MUTED,
+                        Left,
+                    );
+                    let date = list_date(project.updated_at, today);
                     canvas.text(
                         &date,
                         Rect(r.0 + r.2 - 91, r.1, 75, r.3),
@@ -1488,10 +1885,19 @@ impl App {
             RestoreDC(canvas.dc, -1);
         }
         canvas.fill(Rect(254, h - 133, w - 290, 1), 0x2a2a2a);
-        let selection = if self.checked.is_empty() {
-            tr("Выберите чаты", "Select chats").to_owned()
-        } else {
-            trf!("Выбрано: {}", "Selected: {}", self.checked.len())
+        let selection = match self.view {
+            View::Chats if self.checked.is_empty() => {
+                tr("Выберите чаты", "Select chats").to_owned()
+            }
+            View::Chats => trf!("Выбрано: {}", "Selected: {}", self.checked.len()),
+            View::Projects if self.project_checked.is_empty() => {
+                tr("Выберите проекты", "Select projects").to_owned()
+            }
+            View::Projects => trf!(
+                "Выбрано проектов: {}",
+                "Projects selected: {}",
+                self.project_checked.len()
+            ),
         };
         canvas.text(
             &selection,
@@ -1509,21 +1915,19 @@ impl App {
             TINY,
             Left,
         );
-        canvas.text(
-            if self.demo {
-                tr("Демо · вымышленные чаты", "Demo · sample chats")
-            } else {
-                tr(
-                    "Перед удалением закройте OpenCode. Удаление необратимо.",
-                    "Close OpenCode before deleting chats. Deletion is permanent.",
-                )
-            },
-            Rect(254, h - 38, w - 290, 22),
-            11,
-            400,
-            TINY,
-            Left,
-        );
+        let footer = match (self.demo, self.view) {
+            (true, View::Chats) => tr("Демо · вымышленные чаты", "Demo · sample chats"),
+            (true, View::Projects) => tr("Демо · вымышленные проекты", "Demo · sample projects"),
+            (false, View::Chats) => tr(
+                "Перед удалением закройте OpenCode. Удаление необратимо.",
+                "Close OpenCode before deleting chats. Deletion is permanent.",
+            ),
+            (false, View::Projects) => tr(
+                "Папки на диске не изменяются. Закройте OpenCode перед удалением.",
+                "Folders on disk are not changed. Close OpenCode before deleting.",
+            ),
+        };
+        canvas.text(footer, Rect(254, h - 38, w - 290, 22), 11, 400, TINY, Left);
         for button in self.buttons(layout) {
             if let Action::Scope(scope) = button.action {
                 if self.loaded {
@@ -1535,6 +1939,14 @@ impl App {
                     self.paint_button(canvas, &button, &format!("{}    {n}", button.text));
                     continue;
                 }
+            }
+            if button.action == Action::View(View::Projects) && self.projects_loaded {
+                self.paint_button(
+                    canvas,
+                    &button,
+                    &format!("{}    {}", button.text, self.projects.len()),
+                );
+                continue;
             }
             self.paint_button(canvas, &button, button.text);
         }
@@ -1633,6 +2045,12 @@ impl App {
                 };
                 format!("{}\n{}", row.id, row.cwd.as_deref().unwrap_or_default())
             }
+            Action::ProjectRow(index) => {
+                let Some(project) = self.projects.get(index) else {
+                    return;
+                };
+                format!("{}\n{}", project.id, project.worktree)
+            }
             _ => return,
         };
         let h = if value.contains('\n') { 44 } else { 28 };
@@ -1711,7 +2129,13 @@ impl App {
         let h = (buttons_y + 65).max(200);
         let x = (self.width - w) / 2;
         let y = (self.height - h) / 2;
-        let confirm_w = if phrase { 141 } else { 101 };
+        let confirm_w = if matches!(dialog.prompt, Some(Prompt::DeleteProjects(_))) {
+            101
+        } else if phrase {
+            141
+        } else {
+            101
+        };
         self.dialog_layout = Some(DialogLayout {
             shell: Rect(x, y, w, h),
             body: Rect(x + 29, y + 75, 472, body_h + 2),
@@ -1822,11 +2246,16 @@ impl App {
                     self.status = Status::Deleting;
                     self.start(Work::Delete(plan));
                 }
+                Some(Prompt::DeleteProjects(plan)) => {
+                    self.status = Status::Deleting;
+                    self.start(Work::DeleteProjects(plan));
+                }
                 Some(Prompt::Clean(ids)) => self.start(Work::Clean(ids)),
                 _ => {}
             },
             DismissDialog::Find => {
                 if !self.demo {
+                    self.projects_loaded = false;
                     self.start(Work::Load(Some(None)));
                 }
             }
@@ -1880,6 +2309,7 @@ impl App {
         let search = self.search_edit_visible().then(|| self.layout().edit);
         self.position_edit(self.search, search, true);
         let dl = self.dialog_layout;
+        // The dialog's controls take part in the fade as part of the painted frame.
         let visible = self.dialog_transition.is_none();
         self.position_edit(
             self.entry,
@@ -1893,7 +2323,7 @@ impl App {
     fn translate_control(&mut self, hwnd: HWND) {
         if hwnd == self.search {
             self.query = edit_text(hwnd);
-            self.rebuild();
+            self.rebuild_current();
             self.place_edits();
         } else if hwnd == self.entry {
             self.phrase = edit_text(hwnd);
@@ -1913,11 +2343,17 @@ impl App {
         unsafe {
             SetFocus(target);
         }
-        if let Some(Action::Row(index)) = focus {
+        if let Some(action @ (Action::Row(_) | Action::ProjectRow(_))) = focus {
             let view = self.viewport();
-            let target = self.list_geometry().find_map(|(item, r)| {
-                matches!(item, ListItem::Chat(row) if row == index).then_some(r)
-            });
+            let target = self
+                .list_geometry()
+                .find_map(|(item, r)| match (action, item) {
+                    (Action::Row(row), ListItem::Chat(index)) if row == index => Some(r),
+                    (Action::ProjectRow(project), ListItem::Project(index)) if project == index => {
+                        Some(r)
+                    }
+                    _ => None,
+                });
             if let Some(r) = target {
                 if r.1 < view.1 {
                     self.scroll += r.1 - view.1;
@@ -1951,11 +2387,19 @@ impl App {
                 .into_iter()
                 .filter(|b| b.enabled)
             {
-                if button.action == Action::Auxiliary {
+                if button.action == Action::Auxiliary
+                    || self.view == View::Projects && button.action == Action::Select
+                {
                     targets.push(Action::Search);
                 }
                 if button.action == Action::Select && !self.busy {
-                    targets.extend(self.visible.iter().copied().map(Action::Row));
+                    targets.extend(self.visible.iter().copied().map(|index| {
+                        if self.view == View::Projects {
+                            Action::ProjectRow(index)
+                        } else {
+                            Action::Row(index)
+                        }
+                    }));
                 }
                 targets.push(button.action);
             }
@@ -1996,6 +2440,7 @@ impl App {
             let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
             let path = PathBuf::from(std::ffi::OsString::from_wide(&name[..end]));
             self.status = Status::Loading;
+            self.projects_loaded = false;
             self.start(Work::Load(Some(Some(path))));
         }
     }
@@ -2003,8 +2448,24 @@ impl App {
     fn activate(&mut self, action: Action) {
         match action {
             Action::Scope(scope) => {
+                self.view = View::Chats;
                 self.scope = scope;
-                self.rebuild();
+                self.set_search_hint();
+                self.rebuild_current();
+                self.ensure_current();
+            }
+            Action::View(view) => {
+                if view != self.view {
+                    self.view = view;
+                    self.query.clear();
+                    self.scroll = 0;
+                    unsafe {
+                        SetWindowTextW(self.search, wide("").as_ptr());
+                    }
+                    self.set_search_hint();
+                    self.rebuild_current();
+                }
+                self.ensure_current();
             }
             Action::Language(language) if !self.busy && language != Language::current() => {
                 self.change_language(language);
@@ -2084,18 +2545,35 @@ impl App {
                 self.auxiliary = !self.auxiliary;
                 self.rebuild();
             }
-            Action::Row(index) if !self.busy => {
+            Action::Row(index) if !self.busy && self.view == View::Chats => {
                 if let Some(row) = self.rows.get(index) {
                     if !self.checked.remove(&row.id) {
                         self.checked.insert(row.id.clone());
                     }
                 }
             }
-            Action::Select if !self.busy => self
-                .checked
-                .extend(self.visible.iter().map(|i| self.rows[*i].id.clone())),
-            Action::Clear if !self.busy => self.checked.clear(),
+            Action::ProjectRow(index) if !self.busy && self.view == View::Projects => {
+                if let Some(project) = self.projects.get(index) {
+                    if !self.project_checked.remove(&project.id) {
+                        self.project_checked.insert(project.id.clone());
+                    }
+                }
+            }
+            Action::Select if !self.busy => match self.view {
+                View::Chats => self
+                    .checked
+                    .extend(self.visible.iter().map(|i| self.rows[*i].id.clone())),
+                View::Projects => self
+                    .project_checked
+                    .extend(self.visible.iter().map(|i| self.projects[*i].id.clone())),
+            },
+            Action::Clear if !self.busy => match self.view {
+                View::Chats => self.checked.clear(),
+                View::Projects => self.project_checked.clear(),
+            },
             Action::Delete if !self.busy => self.prepare(false),
+            Action::DeleteProjects if !self.busy => self.prepare_projects(false),
+            Action::DeleteProjectsAll if !self.busy => self.prepare_projects(true),
             Action::DeleteAll if !self.busy => self.prepare(true),
             _ => {}
         }
@@ -2172,7 +2650,7 @@ impl App {
     fn change_language(&mut self, language: Language) {
         language.set_current();
         self.update_language_controls();
-        self.rebuild();
+        self.rebuild_current();
         if let Err(error) = language.save() {
             self.open_dialog(Dialog::new(
                 tr("Не удалось сохранить язык", "Could not save language"),
@@ -2181,14 +2659,26 @@ impl App {
         }
     }
 
-    fn update_language_controls(&self) {
+    fn search_hint(&self) -> &'static str {
+        match self.view {
+            View::Chats => tr("Поиск по чатам", "Search chats"),
+            View::Projects => tr("Поиск по проектам", "Search projects"),
+        }
+    }
+
+    fn set_search_hint(&self) {
         unsafe {
             SendMessageW(
                 self.search,
                 EM_SETCUEBANNER,
                 1,
-                wide(tr("Поиск по чатам", "Search chats")).as_ptr() as LPARAM,
+                wide(self.search_hint()).as_ptr() as LPARAM,
             );
+        }
+    }
+
+    fn update_language_controls(&self) {
+        unsafe {
             SendMessageW(
                 self.entry,
                 EM_SETCUEBANNER,
@@ -2199,6 +2689,7 @@ impl App {
                 SetWindowTextW(self.hwnd, wide(demo_title()).as_ptr());
             }
         }
+        self.set_search_hint();
     }
 
     fn mouse_move(&mut self, x: i32, y: i32) {
@@ -2725,8 +3216,73 @@ impl App {
             "после закрытия процессов список чатов доступен",
         )?;
         self.finish_dialog(DismissDialog::Cancel);
+        self.activate(Action::View(View::Projects));
+        let loaded = self.worker.rx.recv_timeout(Duration::from_secs(2))?;
+        verify(
+            matches!(&loaded, Event::Done(Ok(Outcome::ProjectsLoaded(_)), _)),
+            "загрузка проектов в демо",
+        )?;
+        self.event(loaded);
+        verify(
+            self.view == View::Projects && self.projects.len() == 6 && self.visible.len() == 6,
+            "список проектов",
+        )?;
+        verify(
+            self.buttons(self.layout())
+                .iter()
+                .any(|button| button.action == Action::DeleteProjectsAll && button.enabled),
+            "полная очистка проектов",
+        )?;
+        if let Some(path) =
+            std::env::var_os("OPENCODE_MANAGER_PROJECTS_PREVIEW_PATH").map(PathBuf::from)
+        {
+            self.snapshot(&path, Rect(0, 0, self.width, self.height))?;
+        }
+        self.activate(Action::Select);
+        verify(self.project_checked.len() == 6, "выбор всех проектов")?;
+        self.activate(Action::Clear);
+        self.activate(Action::ProjectRow(0));
+        verify(self.project_checked.len() == 1, "выбор одного проекта")?;
+        let plan = make_project_plan(&self.projects, &self.project_checked.clone())?;
+        self.event(Event::Done(Ok(Outcome::ProjectsPrepared(plan)), None));
+        verify(
+            self.dialog
+                .as_ref()
+                .and_then(|dialog| dialog.prompt.as_ref())
+                .is_some_and(|prompt| matches!(prompt, Prompt::DeleteProjects(_))),
+            "подтверждение удаления проекта",
+        )?;
+        if let (Some(path), Some(layout)) = (
+            std::env::var_os("OPENCODE_MANAGER_PROJECT_DELETE_PREVIEW_PATH").map(PathBuf::from),
+            self.dialog_layout,
+        ) {
+            self.snapshot(&path, layout.shell)?;
+        }
+        unsafe {
+            SetWindowTextW(self.entry, wide(delete_word()).as_ptr());
+        }
+        self.translate_control(self.entry);
+        verify(
+            self.dialog_buttons()
+                .iter()
+                .find(|button| button.action == Action::Confirm)
+                .is_some_and(|button| button.enabled),
+            "фраза подтверждения проекта",
+        )?;
+        self.finish_dialog(DismissDialog::Confirm);
+        let deleted = self.worker.rx.recv_timeout(Duration::from_secs(2))?;
+        verify(
+            matches!(&deleted, Event::Done(Ok(Outcome::ProjectsDeleted(_)), _)),
+            "удаление проекта в демо",
+        )?;
+        self.event(deleted);
+        verify(
+            self.projects.len() == 5 && self.project_checked.is_empty(),
+            "проект удалён из списка",
+        )?;
+        self.finish_dialog(DismissDialog::Cancel);
         crate::stdout(
-            &serde_json::json!({"ok":true, "ui":"Win32", "demo_chats":8, "snapshot":snapshot})
+            &serde_json::json!({"ok":true, "ui":"Win32", "demo_chats":8, "demo_projects":5, "snapshot":snapshot})
                 .to_string(),
         )
     }

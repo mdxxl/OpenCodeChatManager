@@ -38,6 +38,7 @@ pub enum Glyph {
     Close = 9,
     Minimize,
     Maximize,
+    Folder = 12,
     Code = 14,
 }
 

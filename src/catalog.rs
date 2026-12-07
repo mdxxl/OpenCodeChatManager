@@ -2,7 +2,7 @@ use crate::discovery::is_session_id;
 use crate::language::tr;
 use crate::service::{existing_ids, open_database};
 use crate::{err, Result};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -115,6 +115,66 @@ impl SidebarCatalog {
 
     fn exists(&self) -> Result<bool> {
         Ok(self.desktop.try_exists()?)
+    }
+
+    pub fn clean_projects(&self, ids: &HashSet<String>) -> Result<usize> {
+        if ids.is_empty() || !self.exists()? {
+            return Ok(0);
+        }
+        let mut db = open_database(&self.desktop, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored = transaction
+            .query_row(
+                "SELECT value, updated_at FROM state
+                 WHERE name = 'opencode.global.dat' AND key = 'server'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((original, updated_at)) = stored else {
+            return Ok(0);
+        };
+        let mut value: Value = serde_json::from_str(&original)?;
+        let mut removed = 0;
+        let mut changed = false;
+        if let Some(scopes) = value["usedProjectIDs"].as_object_mut() {
+            for projects in scopes.values_mut() {
+                if let Some(projects) = projects.as_array_mut() {
+                    let before = projects.len();
+                    projects.retain(|id| !id.as_str().is_some_and(|id| ids.contains(id)));
+                    removed += before - projects.len();
+                    changed |= projects.len() != before;
+                }
+            }
+        }
+        if let Some(scopes) = value["lastProjectID"].as_object_mut() {
+            let before = scopes.len();
+            scopes.retain(|_, id| !id.as_str().is_some_and(|id| ids.contains(id)));
+            changed |= scopes.len() != before;
+        }
+        if !changed {
+            return Ok(0);
+        }
+        let millis = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        let mut entry = Entry {
+            name: "opencode.global.dat".to_owned(),
+            key: "server".to_owned(),
+            original,
+            updated_at,
+            value,
+        };
+        write_backup(&self.desktop, &[&mut entry], millis)?;
+        transaction.execute(
+            "UPDATE state SET value = ?3, updated_at = ?4 WHERE name = ?1 AND key = ?2",
+            (
+                &entry.name,
+                &entry.key,
+                entry.value.to_string(),
+                millis as i64,
+            ),
+        )?;
+        transaction.commit()?;
+        Ok(removed)
     }
 }
 
@@ -326,6 +386,42 @@ mod tests {
         let draft: String =
             desktop.query_row("SELECT value FROM document", [], |row| row.get(0))?;
         assert_eq!(draft, "unsent message");
+        assert_eq!(
+            fs::read_dir(directory.path().join("chat-manager-backups"))?.count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removes_deleted_project_ids_from_desktop_state() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = SidebarCatalog {
+            sessions: directory.path().join("opencode.db"),
+            desktop: directory.path().join("drafts.sqlite"),
+        };
+        let desktop = Connection::open(&catalog.desktop)?;
+        desktop.execute_batch(
+            "CREATE TABLE state(name TEXT, key TEXT, value TEXT, updated_at INT, PRIMARY KEY(name, key));
+             INSERT INTO state VALUES ('opencode.global.dat', 'server',
+                 '{\"usedProjectIDs\":{\"local\":[\"prj_a\",\"prj_b\"]},\"lastProjectID\":{\"local\":\"prj_a\"},\"hostnames\":{\"sidecar\":\"pc\"}}',
+                 1);",
+        )?;
+        assert_eq!(
+            catalog.clean_projects(&HashSet::from(["prj_a".to_owned()]))?,
+            1
+        );
+        let value: String = desktop.query_row(
+            "SELECT value FROM state WHERE name = 'opencode.global.dat' AND key = 'server'",
+            [],
+            |row| row.get(0),
+        )?;
+        let value: Value = serde_json::from_str(&value)?;
+        assert_eq!(value["usedProjectIDs"]["local"], json!(["prj_b"]));
+        assert!(value["lastProjectID"]
+            .as_object()
+            .is_some_and(|map| map.is_empty()));
+        assert_eq!(value["hostnames"]["sidecar"], "pc");
         assert_eq!(
             fs::read_dir(directory.path().join("chat-manager-backups"))?.count(),
             1
